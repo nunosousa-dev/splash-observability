@@ -388,31 +388,78 @@ def request_summary(body):
     }
 
 
-def iter_json_objects(chunk):
-    """Yield JSON objects from a raw response chunk (SSE or plain JSON body).
+class SSEParser:
+    """Observe LF/CRLF events without changing the bytes sent to the client.
 
-    A single TCP chunk can carry several SSE lines, so parse line by line.
+    Buffer at most 1 MiB of data and partial line bytes by default. Skip
+    oversized events through the next blank line, even if a later line
+    looks like a terminator. Never dispatch a partial event at EOF.
     """
-    text = chunk.decode("utf-8", errors="replace")
-    if not text.strip():
-        return
-    if text.lstrip().startswith("{"):
+
+    def __init__(self, max_bytes=1024 * 1024):
+        self.max_bytes = max_bytes
+        self.done = False
+        self.oversized = False
+        self._line = bytearray()
+        self._data = bytearray()
+        self._skip_line = False
+        self._skip_event = False
+        self._first = True
+
+    def feed(self, chunk):
+        """Yield complete JSON objects. Ignore malformed data and non-data fields."""
+        start = 0
+        while start < len(chunk) and not self.done:
+            end = chunk.find(b"\n", start)
+            part = chunk[start:] if end < 0 else chunk[start:end]
+            if len(self._data) + len(self._line) + len(part) > self.max_bytes:
+                self.oversized = self._skip_event = self._skip_line = True
+                self._data.clear()
+                self._line.clear()
+            if not self._skip_line:
+                self._line.extend(part)
+            if end < 0:
+                return
+            start = end + 1
+            if self._skip_line:
+                self._skip_line = False
+                self._first = False
+                continue
+            line = bytes(self._line).removesuffix(b"\r")
+            self._line.clear()
+            if self._first:
+                line = line.removeprefix(b"\xef\xbb\xbf")
+                self._first = False
+            if self._skip_event:
+                if not line:
+                    self._skip_event = False
+                continue
+            if line == b"data" or line.startswith(b"data:"):
+                self._data.extend(line[5:].removeprefix(b" "))
+                self._data.append(10)
+            elif not line and self._data:
+                payload = self._data[:-1]
+                self._data.clear()
+                if payload == b"[DONE]":
+                    self.done = True
+                    return
+                try:
+                    obj = json.loads(payload.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(obj, dict):
+                    yield obj
+
+
+def iter_json_objects(chunk):
+    """Read a complete response body. Live streams reuse one SSEParser per request."""
+    if chunk.lstrip().startswith(b"{"):
         try:
-            yield json.loads(text)
-            return
-        except Exception:
+            yield json.loads(chunk.decode("utf-8"))
+        except (ValueError, RecursionError):
             pass
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or not line.startswith("data:"):
-            continue
-        payload = line[5:].strip()
-        if not payload or payload == "[DONE]":
-            continue
-        try:
-            yield json.loads(payload)
-        except Exception:
-            continue
+    else:
+        yield from SSEParser().feed(chunk)
 
 
 def usage_from(obj):
@@ -637,8 +684,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             metrics = obj.get("metrics")
             if isinstance(metrics, dict):
                 upstream_metrics = metrics
-            for choice in obj.get("choices", []):
+            for choice in obj.get("choices") or []:
+                if not isinstance(choice, dict):
+                    continue
                 delta = choice.get("delta") or choice.get("message") or {}
+                if not isinstance(delta, dict):
+                    continue
                 content_chars += len(delta.get("content") or "")
                 reasoning_chars += len(delta.get("reasoning_content") or "")
                 tool_calls += len(delta.get("tool_calls") or [])
@@ -655,15 +706,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     continue
                 self.send_header(key, value)
             self.end_headers()
-            done = False
+            parser = SSEParser()
             try:
-                while not done:
-                    chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(4096)
+                # Splash keeps its socket open after [DONE]. Only a complete
+                # data event ends the response, never a substring in a delta.
+                while not parser.done:
+                    try:
+                        chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(4096)
+                    except (http.client.IncompleteRead, ConnectionResetError, TimeoutError):
+                        # Only the upstream read failed. Preserve completed events
+                        # and record truncation rather than a client disconnect.
+                        break
                     if not chunk:
                         break
                     last_byte = time.monotonic()
                     chunks += 1
-                    for obj in iter_json_objects(chunk):
+                    for obj in parser.feed(chunk):
                         fold(obj)
                         err = obj.get("error") if isinstance(obj, dict) else None
                         if err:
@@ -672,12 +730,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if ttft is None and (content_chars or reasoning_chars or tool_calls):
                         ttft = time.monotonic()
                     self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
-                    # Splash ends a stream with `data: [DONE]` and then keeps the
-                    # connection alive for reuse. Waiting for EOF would block on every
-                    # streaming request until the upstream timeout (up to 600s),
-                    # inflating duration and delaying the trace record.
-                    if b"[DONE]" in chunk:
-                        done = True
+                if not error_type:
+                    if not parser.done:
+                        error_type = "stream_truncated"
+                    elif parser.oversized:
+                        error_type = "stream_event_too_large"
                 self.wfile.write(b"0\r\n\r\n")
             except (BrokenPipeError, ConnectionResetError):
                 COUNTERS["splash_obs_client_disconnects_total"].inc({"model": model})

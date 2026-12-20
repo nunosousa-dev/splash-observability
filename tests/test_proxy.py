@@ -114,6 +114,19 @@ class Upstream:
             h.wfile.write(b"data: %s\n\n" % json.dumps(final).encode())
             h.wfile.write(b"data: [DONE]\n\n")
             h.wfile.flush()
+        elif s in ("fragmented", "truncated", "broken_chunked"):
+            h.send_response(200)
+            h.send_header("Content-Type", "text/event-stream")
+            h.send_header("Transfer-Encoding", "chunked")
+            h.end_headers()
+            # HTTP chunks make read1 boundaries deterministic even if TCP
+            # coalesces the writes. Leave the successful connection open.
+            for part in self.parts:
+                h.wfile.write(b"%x\r\n" % len(part) + part + b"\r\n")
+            if s == "broken_chunked":
+                h.close_connection = True
+            elif s == "truncated":
+                h.wfile.write(b"0\r\n\r\n")
         elif s == "slow_stream":
             h.reply_stream_headers()
             for i in range(6):
@@ -155,9 +168,23 @@ UP = Upstream()
 proxy.UPSTREAM_HOST = "127.0.0.1"
 proxy.UPSTREAM_PORT = UP.port
 
+# A response can reach the client before its trace is written. Wait for
+# handlers to finish before the next test clears the shared trace file.
+class StubProxyHandler(proxy.Handler):
+    pending = []
+
+    def do_POST(self):
+        finished = threading.Event()
+        self.pending.append(finished)
+        try:
+            super().do_POST()
+        finally:
+            finished.set()
+
+
 _servers = []
 for _host, _port, _only in (("127.0.0.1", 18100, False), ("127.0.0.1", 18101, True)):
-    _handler = type("H", (proxy.Handler,), {"metrics_only": _only})
+    _handler = type("H", (StubProxyHandler,), {"metrics_only": _only})
     _srv = ThreadingHTTPServer((_host, _port), _handler)
     _servers.append(_srv)
     threading.Thread(target=_srv.serve_forever, daemon=True).start()
@@ -187,13 +214,14 @@ def chat(stream=False, model="stub-model"):
         resp = urllib.request.urlopen(req, timeout=20)
         return resp.status, resp.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        with e:
+            return e.code, e.read()
 
 
 def _read_trace():
     if not os.path.exists(TRACE_LOG):
         return []
-    with open(TRACE_LOG, encoding="utf-8") as fh:
+    with proxy.TRACE_LOCK, open(TRACE_LOG, encoding="utf-8") as fh:
         return [json.loads(line) for line in fh if line.strip()]
 
 
@@ -240,6 +268,8 @@ class ProxyTest(unittest.TestCase):
             os.remove(TRACE_LOG)
 
     def tearDown(self):
+        while StubProxyHandler.pending:
+            self.assertTrue(StubProxyHandler.pending.pop().wait(10), "POST handler still running")
         logging.getLogger("splash-obs").removeHandler(self._cap)
 
     @classmethod
@@ -297,7 +327,8 @@ class ProxyTest(unittest.TestCase):
                                      headers={"Content-Type": "application/json"})
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req, timeout=10)
-        self.assertEqual(405, ctx.exception.code)
+        with ctx.exception:
+            self.assertEqual(405, ctx.exception.code)
 
     def test_metrics_post_does_not_reach_upstream(self):
         req = urllib.request.Request(METRICS + "/v1/chat/completions",
@@ -306,8 +337,8 @@ class ProxyTest(unittest.TestCase):
                                      headers={"Content-Type": "application/json"})
         try:
             urllib.request.urlopen(req, timeout=10)
-        except urllib.error.HTTPError:
-            pass
+        except urllib.error.HTTPError as exc:
+            exc.close()
         self.assertIsNone(UP.path, "metrics listener forwarded a request upstream")
 
     def test_upstream_splash_passthrough(self):
@@ -337,6 +368,89 @@ class ProxyTest(unittest.TestCase):
         UP.scenario = "rate_limited"
         chat()
         self.assertEqual("rate_limit_exceeded", self.last_trace()["error_type"])
+
+    def test_fragmented_stream_through_proxy(self):
+        UP.scenario = "fragmented"
+        UP.parts = [
+            b': heartbeat [DONE]\r\n\r\n',
+            b'data: {"choices":[{"delta":{"content":"literal [DONE] a\xc3',
+            b'\xa7\xc3\xa3o"}}],\r',
+            b'\ndata: "id":"split"}\r\n\r\n',
+            b'data: {"choices":[{"finish_reason":"stop"}],"usage":{"total_',
+            b'tokens":7}}\n\ndata: [DO',
+            b'NE]\r\n\r\n',
+        ]
+        started = time.monotonic()
+        status, body = chat(stream=True)
+        self.assertLess(time.monotonic() - started, 5, "waited for EOF after a split sentinel")
+        self.assertEqual(200, status)
+        self.assertEqual(b"".join(UP.parts), body)
+        record = self.last_trace()
+        self.assertEqual("split", record["response_id"])
+        self.assertEqual(len("literal [DONE] ação"), record["output_chars"])
+        self.assertEqual("stop", record["finish_reason"])
+        self.assertEqual(7, record["usage"]["total_tokens"])
+        self.assertIsNone(record["error_type"])
+        self.assertNotIn("literal", json.dumps(record))
+
+    def test_truncated_stream_does_not_dispatch_an_unfinished_event(self):
+        UP.scenario = "truncated"
+        UP.parts = [b'data: {"id":"ok"}\n\n', b'data: {"usage":{"total_tokens":7}}\n']
+        self.assertEqual((200, b"".join(UP.parts)), chat(stream=True))
+        record = self.last_trace()
+        self.assertEqual("ok", record["response_id"])
+        self.assertIsNone(record["usage"])
+        self.assertEqual("stream_truncated", record["error_type"])
+
+    def test_fragmented_stream_preserves_upstream_error_at_eof(self):
+        UP.scenario = "truncated"
+        UP.parts = [b'data: {"error":{"type":"engine_', b'crashed"}}\n\n']
+        self.assertEqual((200, b"".join(UP.parts)), chat(stream=True))
+        self.assertEqual("engine_crashed", self.last_trace()["error_type"])
+
+    def test_abrupt_upstream_eof_still_records_truncation(self):
+        UP.scenario = "broken_chunked"
+        UP.parts = [b'data: {"id":"before"}\n\n', b'data: [DON']
+        self.assertEqual((200, b"".join(UP.parts)), chat(stream=True))
+        self.assertEqual("stream_truncated", self.last_trace()["error_type"])
+
+    def test_sse_exact_sentinel_and_malformed_data(self):
+        parser = proxy.SSEParser()
+        wire = (b'data: [DONE] \n\ndata:  [DONE]\n\ndata: [DONE]\ndata: extra\n\n'
+                b'data: broken\n\ndata: null\n\ndata: {"id":"\xff"}\n\n'
+                b'data:{"id":"ok"}\r\n\r\ndata: [DONE]\n')
+        self.assertEqual([{"id": "ok"}], [obj for byte in wire for obj in parser.feed(bytes([byte]))])
+        self.assertFalse(parser.done)
+        self.assertEqual([], list(parser.feed(b'\ndata: {"id":"late"}\n\n')))
+        self.assertTrue(parser.done)
+
+    def test_sse_limit_also_applies_to_accumulated_data_lines(self):
+        parser = proxy.SSEParser(max_bytes=32)
+        for _ in range(20):
+            self.assertEqual([], list(parser.feed(b"data: abcd\n")))
+        self.assertTrue(parser.oversized)
+        self.assertEqual([], list(parser.feed(b"\ndata: [DONE]\n\n")))
+        self.assertTrue(parser.done)
+
+    def test_oversized_event_is_forwarded_and_metadata_resumes(self):
+        UP.scenario = "fragmented"
+        UP.parts = [
+            b'data: {"id":"huge","text":"' + b"x" * (1024 * 1024) + b'"}\n\n',
+            b'data: {"id":"next"}\n\ndata: [DONE]\n\n',
+        ]
+        self.assertEqual((200, b"".join(UP.parts)), chat(stream=True))
+        record = self.last_trace()
+        self.assertEqual("next", record["response_id"])
+        self.assertEqual("stream_event_too_large", record["error_type"])
+
+    def test_sse_over_limit_skips_until_a_blank_line(self):
+        parser = proxy.SSEParser(max_bytes=32)
+        self.assertEqual([], list(parser.feed(b"data: " + b"x" * 1000)))
+        self.assertEqual([], list(parser.feed(b"\ndata: [DONE]\n\n")))
+        self.assertTrue(parser.oversized)
+        self.assertFalse(parser.done)
+        self.assertEqual([{"id": 1}], list(parser.feed(b'data: {"id":1}\n\ndata: [DONE]\n\n')))
+        self.assertTrue(parser.done)
 
     def test_stream_error_object_is_classified(self):
         UP.scenario = "stream_error_object"
@@ -438,7 +552,8 @@ class ProxyTest(unittest.TestCase):
             try:
                 urllib.request.urlopen(req, timeout=20).read()
             except urllib.error.HTTPError as e:
-                e.read()
+                with e:
+                    e.read()
             raw = json.dumps(self.last_trace())
             self.assertNotIn("SECRET-PROMPT-TEXT", raw, "%s leaked prompt text" % scenario)
             # The stub's completion text is "hi" (plain) / "xxxxxxxxxx" (stream).
